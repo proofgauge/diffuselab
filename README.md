@@ -95,6 +95,38 @@ for n in (80, 160, 320):
 
 The fields are analytic, but the integrators have discretization error. DDPM caps the cosine rate at 20 near the prior. Linear Flow Matching uses the conditional mean velocity of independent endpoint pairs and makes no global optimal transport guarantee. Rectified Flow fits a kernel to 3,000 simulated pairs with teacher seed 7, 50 teacher steps and bandwidth 0.05. A guided reflow run fits its teacher at the requested weight.
 
+### Check narrow mixtures
+
+Linear Flow Matching uses the component variance
+$(1-t)^2 + t^2 \sigma^2$ all the way to the target. At $t=1$ the velocity
+equals the observed point and the posterior agrees with VP at $s=0$.
+The following two components are only four standard deviations apart.
+
+```python
+import numpy as np
+from diffuselab import GMM, MixtureModel
+
+g = GMM(np.array([[0., 0.], [4e-4, 0.]]), 1e-4,
+        np.array([0.6, 0.4]), np.array([0, 1]))
+model = MixtureModel(g)
+x = np.array([[1e-4, 1e-4]])
+p, _, var = model.fm_posterior(x, 1)
+print(var, p[0])  # 1e-08 [0.98793687 0.01206313]
+np.testing.assert_allclose(p, model.vp_posterior(x, 0)[0])
+np.testing.assert_array_equal(model.fm_velocity(x, 1), x)
+```
+
+A custom mixture needs a positive finite component standard deviation and
+positive probability mass in the selected class. Zero-weight components
+receive zero posterior probability. Times must be in [0, 1]. Narrow targets
+may require finer integration even when the analytic field is exact.
+
+The field routines process point-to-component distances in blocks and
+reduce each block to posterior mean centres. Explicit posterior calls still
+return the full probability matrix. The samplers allocate one array of
+`(steps + 1, particles, 2)` doubles per trajectory. Cached reflow teachers
+keep the endpoint pairs only.
+
 ## Interpreting the measurements
 
 - **NFE** counts batched field evaluations during sampling. DDPM and rectified Euler use one per step. DDIM and linear Flow Matching use two. Combining conditioned and unconditioned fields at a weight other than 1 doubles those calls. Reflow fitting and rendering are excluded.
@@ -118,7 +150,7 @@ diffuselab demo -o build/demo.gif
 ```bash
 python -m pip install -e ".[dev]"
 ruff check .
-pytest tests/test_numerical_accuracy.py
+pytest tests/test_numerical_accuracy.py tests/test_mixture_fields.py
 pytest
 ```
 

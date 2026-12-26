@@ -150,9 +150,11 @@ def vp_beta(s: Array | float) -> Array:
 
 
 def _softmax_rows(logits: Array) -> Array:
-    logits = logits - logits.max(axis=1, keepdims=True)
-    w = np.exp(logits)
-    return w / w.sum(axis=1, keepdims=True)
+    """Normalize a scratch matrix in place."""
+    logits -= logits.max(axis=1, keepdims=True)
+    np.exp(logits, out=logits)
+    logits /= logits.sum(axis=1, keepdims=True)
+    return logits
 
 
 # --------------------------------------------------------------------------------------
@@ -166,27 +168,68 @@ class MixtureModel:
     class_modes: tuple[int, ...] | None = None  # None = unconditional
 
     def _components(self) -> tuple[Array, Array]:
-        if self.class_modes is None:
-            return self.gmm.means, self.gmm.weights
-        mask = np.isin(self.gmm.labels, self.class_modes)
-        w = self.gmm.weights[mask]
-        return self.gmm.means[mask], w / w.sum()
+        mu, w = _points(self.gmm.means), np.asarray(self.gmm.weights, dtype=float)
+        if w.shape != (len(mu),) or not np.isfinite(w).all() or np.any(w < 0):
+            raise ValueError("expected one finite nonnegative weight per component")
+        if self.class_modes is not None:
+            mask = np.isin(self.gmm.labels, self.class_modes)
+            mu, w = mu[mask], w[mask]
+        if not np.any(w > 0):
+            raise ValueError("selected mixture must have positive mass")
+        return mu, w
+
+    def _variance(self) -> float:
+        sd = float(self.gmm.std)
+        if not (sd > 0 and 0 < sd * sd < np.inf):
+            raise ValueError("expected a positive standard deviation with finite nonzero variance")
+        return sd * sd
+
+    def _vp_params(self, s: float) -> tuple[float, float]:
+        if not 0 <= s <= 1:
+            raise ValueError("noise time must be in [0, 1]")
+        sd2 = self._variance()
+        if s == 1:
+            return 0.0, 1.0
+        ab = float(vp_alpha_bar(s))
+        # Evaluate 1 - alpha_bar without subtracting near-equal numbers at s=0.
+        noise = np.sin(s * _COS_RATE) * np.sin((s + 2 * _COS_S) * _COS_RATE) / _COS_NORM**2
+        return np.sqrt(ab), ab * sd2 + noise
+
+    def _fm_params(self, t: float) -> tuple[float, float]:
+        if not 0 <= t <= 1:
+            raise ValueError("generative time must be in [0, 1]")
+        return t, (1.0 - t) ** 2 + t**2 * self._variance()
+
+    def _posterior(
+        self, x: Array, scale: float, var: float, *, mean: bool = False,
+    ) -> tuple[Array, Array, float]:
+        """Return component probabilities or reduce each block to E[mu | x]."""
+        mu, w = self._components()
+        log_w = np.log(w, out=np.full_like(w, -np.inf), where=w > 0)
+        values = np.empty((len(x), 2 if mean else len(mu)))
+        inactive = w == 0
+        for rows, d2 in _squared_blocks(x, scale * mu):
+            # Remove the common distance before scaling. Adding log weights
+            # to very large negative exponents would erase unequal priors.
+            d2[:, inactive] = np.inf
+            d2 -= d2.min(axis=1, keepdims=True)
+            d2 *= -0.5
+            with np.errstate(over="ignore"):
+                d2 /= var  # far components may legitimately have zero posterior
+            d2 += log_w
+            probs = _softmax_rows(d2)
+            values[rows] = probs @ mu if mean else probs
+        return values, mu, var
 
     def vp_posterior(self, x: Array, s: float) -> tuple[Array, Array, float]:
-        mu, w = self._components()
-        ab = float(vp_alpha_bar(s))
-        a = np.sqrt(ab)
-        var = ab * self.gmm.std**2 + (1.0 - ab)
-        d2 = ((x[:, None, :] - a * mu[None, :, :]) ** 2).sum(-1)
-        r = _softmax_rows(np.log(w)[None, :] - d2 / (2.0 * var))
-        return r, mu, var
+        return self._posterior(_points(x), *self._vp_params(s))
 
     def vp_score(self, x: Array, s: float) -> Array:
         """grad_x log p_s(x) of the VP-noised mixture."""
-        r, mu, var = self.vp_posterior(x, s)
-        a = np.sqrt(float(vp_alpha_bar(s)))
-        comp = -(x[:, None, :] - a * mu[None, :, :]) / var
-        return (r[:, :, None] * comp).sum(axis=1)
+        x = _points(x)
+        a, var = self._vp_params(s)
+        mean, _, _ = self._posterior(x, a, var, mean=True)
+        return (a * mean - x) / var
 
     def vp_velocity(self, x: Array, s: float) -> Array:
         """Probability-flow velocity in noise time, including its finite limit at s=1.
@@ -195,31 +238,32 @@ class MixtureModel:
         analytically before evaluating the mixture, avoiding an infinite rate
         times a vanishing residual at the Gaussian prior.
         """
-        r, mu, var = self.vp_posterior(x, s)
-        a = np.sqrt(float(vp_alpha_bar(s)))
+        x = _points(x)
+        a, var = self._vp_params(s)
+        mean, _, _ = self._posterior(x, a, var, mean=True)
         da = -_COS_RATE * np.sin((s + _COS_S) * _COS_RATE) / _COS_NORM
-        return da * (r @ mu + a * (self.gmm.std**2 - 1.0) * x) / var
+        return da * (mean - a * x + a * float(self.gmm.std)**2 * x) / var
 
     def fm_posterior(self, x: Array, t: float) -> tuple[Array, Array, float]:
-        mu, w = self._components()
-        var = max((1.0 - t) ** 2 + t**2 * self.gmm.std**2, 1e-6)
-        d2 = ((x[:, None, :] - t * mu[None, :, :]) ** 2).sum(-1)
-        r = _softmax_rows(np.log(w)[None, :] - d2 / (2.0 * var))
-        return r, mu, var
+        return self._posterior(_points(x), *self._fm_params(t))
 
     def fm_velocity(self, x: Array, t: float) -> Array:
         """Marginal velocity v_t(x) = E[x_1 - x_0 | x_t = x]."""
-        r, mu, var = self.fm_posterior(x, t)
-        sd2 = self.gmm.std**2
-        dev = x[:, None, :] - t * mu[None, :, :]
-        e1 = mu[None, :, :] + (t * sd2 / var) * dev
-        e0 = ((1.0 - t) / var) * dev
-        return (r[:, :, None] * (e1 - e0)).sum(axis=1)
+        x = _points(x)
+        _, var = self._fm_params(t)
+        if t == 1.0:
+            self._components()
+            return x.copy()
+        mean, _, _ = self._posterior(x, t, var, mean=True)
+        # All components have the same conditional covariance. Average their
+        # centres first to avoid materializing two (points, components, 2) tensors.
+        return mean + ((t * float(self.gmm.std)**2 - (1.0 - t)) / var) * (x - t * mean)
 
     def fm_score(self, x: Array, t: float) -> Array:
-        r, mu, var = self.fm_posterior(x, t)
-        comp = -(x[:, None, :] - t * mu[None, :, :]) / var
-        return (r[:, :, None] * comp).sum(axis=1)
+        x = _points(x)
+        _, var = self._fm_params(t)
+        mean, _, _ = self._posterior(x, t, var, mean=True)
+        return (t * mean - x) / var
 
 
 # --------------------------------------------------------------------------------------
@@ -242,6 +286,15 @@ class SampleResult:
         return self.trajectory[-1]
 
 
+def _trajectory(x_init: Array, steps: int) -> Array:
+    if not isinstance(steps, (int, np.integer)) or steps < 1:
+        raise ValueError("steps must be a positive integer")
+    initial = _points(x_init)
+    traj = np.empty((steps + 1, *initial.shape))
+    traj[0] = initial
+    return traj
+
+
 def _guided(cond: Array, uncond: Array, w: float) -> Array:
     return uncond + w * (cond - uncond)
 
@@ -261,9 +314,11 @@ def sample_vp(
     `stochastic=False` integrates the probability-flow ODE (DDIM) with midpoint RK2.
     """
     rng = rng or np.random.default_rng(0)
+    traj = _trajectory(x_init, steps)
     s_grid = np.linspace(1.0, 0.0, steps + 1)
-    x = np.array(x_init, dtype=float, copy=True)
-    traj = [x.copy()]
+    x = traj[0]
+    if not np.isfinite(cfg_scale):
+        raise ValueError("cfg_scale must be finite")
     use_cfg = uncond is not None and cfg_scale != 1.0
 
     def evaluate(xx: Array, ss: float) -> Array:
@@ -285,9 +340,9 @@ def sample_vp(
             k1 = evaluate(x, s_now)
             xm = x + 0.5 * ds * k1
             x = x + ds * evaluate(xm, s_mid)
-        traj.append(x.copy())
+        traj[i + 1] = x
     nfe = steps * (1 if stochastic else 2) * (2 if use_cfg else 1)
-    return SampleResult(np.array(traj), 1.0 - s_grid, "ddpm" if stochastic else "ddim", nfe, use_cfg)
+    return SampleResult(traj, 1.0 - s_grid, "ddpm" if stochastic else "ddim", nfe, use_cfg)
 
 
 def sample_flow(
@@ -298,9 +353,11 @@ def sample_flow(
     uncond: MixtureModel | None = None,
 ) -> SampleResult:
     """Midpoint integration of the linear flow-matching velocity from t=0 to t=1."""
+    traj = _trajectory(x_init, steps)
     grid = np.linspace(0.0, 1.0, steps + 1)
-    x = np.array(x_init, dtype=float, copy=True)
-    traj = [x.copy()]
+    x = traj[0]
+    if not np.isfinite(cfg_scale):
+        raise ValueError("cfg_scale must be finite")
     use_cfg = uncond is not None and cfg_scale != 1.0
 
     def vel(xx: Array, tt: float) -> Array:
@@ -314,8 +371,8 @@ def sample_flow(
         h = t1 - t0
         k1 = vel(x, t0)
         x = x + h * vel(x + 0.5 * h * k1, t0 + 0.5 * h)
-        traj.append(x.copy())
-    return SampleResult(np.array(traj), grid, "flow-matching", 2 * steps * (2 if use_cfg else 1), use_cfg)
+        traj[i + 1] = x
+    return SampleResult(traj, grid, "flow-matching", 2 * steps * (2 if use_cfg else 1), use_cfg)
 
 
 # --------------------------------------------------------------------------------------
@@ -327,7 +384,17 @@ class ReflowField:
     y: Array  # generated endpoints
     bandwidth: float
 
+    def __post_init__(self) -> None:
+        self.z, self.y = _points(self.z), _points(self.y)
+        if self.z.shape != self.y.shape:
+            raise ValueError("expected matching prior and target endpoint counts")
+        if not 0 < self.bandwidth < np.inf:
+            raise ValueError("bandwidth must be positive and finite")
+
     def velocity(self, x: Array, t: float) -> Array:
+        x = _points(x)
+        if not 0 <= t <= 1:
+            raise ValueError("generative time must be in [0, 1]")
         xt = (1.0 - t) * self.z + t * self.y
         u = self.y - self.z
         result = np.empty(x.shape, dtype=float)
@@ -343,20 +410,22 @@ def fit_reflow(model: MixtureModel, n_pairs: int = 1200, teacher_steps: int = 50
     """Generate (noise, data) pairs with the flow-matching ODE and fit the rectified field."""
     rng = np.random.default_rng(seed)
     z = rng.standard_normal((n_pairs, 2))
-    y = sample_flow(model, z, teacher_steps, cfg_scale, uncond).final
+    # A view of the last frame would keep the entire teacher trajectory alive
+    # for the lifetime of a cached reflow field.
+    y = sample_flow(model, z, teacher_steps, cfg_scale, uncond).final.copy()
     return ReflowField(z, y, bandwidth)
 
 
 def sample_rectified(field_: ReflowField, x_init: Array, steps: int) -> SampleResult:
     """Plain Euler integration of the rectified field (NFE = steps)."""
+    traj = _trajectory(x_init, steps)
     grid = np.linspace(0.0, 1.0, steps + 1)
-    x = np.array(x_init, dtype=float, copy=True)
-    traj = [x.copy()]
+    x = traj[0]
     for i in range(steps):
         t0, t1 = float(grid[i]), float(grid[i + 1])
         x = x + (t1 - t0) * field_.velocity(x, t0)
-        traj.append(x.copy())
-    return SampleResult(np.array(traj), grid, "rectified-flow", steps)
+        traj[i + 1] = x
+    return SampleResult(traj, grid, "rectified-flow", steps)
 
 
 # --------------------------------------------------------------------------------------
