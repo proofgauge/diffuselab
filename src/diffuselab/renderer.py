@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from .diffusion import MixtureModel, vp_beta
+from .diffusion import MixtureModel, sample_vp
 from .presets import PRESET_LIST, SAMPLER_LABELS, RunResult, simulate
 
 BG = (6, 7, 12)
@@ -85,6 +85,16 @@ def _grid(d: ImageDraw.ImageDraw, view: View, s: float) -> None:
         if y0 <= gy <= y1:
             d.line([(x0, gy), (x1, gy)], fill=col, width=1)
     d.rectangle([x0, y0, x1, y1], outline=(44, 52, 74), width=max(1, int(s)))
+
+
+def _plot_panel(rect, extent: float, s: float) -> tuple[Image.Image, View, tuple[int, int]]:
+    """Clip large excursions to this panel, away from adjacent plots and axes."""
+    x0, y0, x1, y1 = map(round, rect)
+    w, h = max(1, x1 - x0), max(1, y1 - y0)
+    panel = Image.new("RGB", (w + 1, h + 1), BG)
+    view = View((0, 0, w, h), extent)
+    _grid(ImageDraw.Draw(panel), view, s)
+    return panel, view, (x0, y0)
 
 
 def _reference(img: Image.Image, view: View, ref: np.ndarray, s: float) -> None:
@@ -169,21 +179,9 @@ def _vector_field(img: Image.Image, view: View, model: MixtureModel, s: float, t
     for rr in (2.7, 1.7):
         for a in np.linspace(0, 2 * np.pi, 18, endpoint=False) + 0.07 * rr:
             seeds.append((rr * np.cos(a), rr * np.sin(a)))
-    x = np.array(seeds)
-    lines = [x.copy()]
-    s_grid = np.linspace(0.97, 0.02, 120)
-    for i in range(len(s_grid) - 1):
-        sn, sx = s_grid[i], s_grid[i + 1]
-        ds = sx - sn
-        sm = 0.5 * (sn + sx)
-        beta = float(vp_beta(sm))
-
-        def vel(xx, sm=sm, beta=beta):
-            return -0.5 * beta * xx - 0.5 * beta * model.vp_score(xx, sm)
-
-        x = x + ds * vel(x + 0.5 * ds * vel(x))
-        lines.append(x.copy())
-    lines = np.array(lines)
+    streamlines = sample_vp(model, np.array(seeds), steps=120, stochastic=False)
+    lines = streamlines.trajectory
+    s_grid = 1.0 - streamlines.times
     layer = Image.new("RGB", img.size, (0, 0, 0))
     dl = ImageDraw.Draw(layer)
     for j in range(lines.shape[1]):
@@ -208,11 +206,7 @@ def _hud(d: ImageDraw.ImageDraw, run: RunResult, x: float, y: float, s: float) -
         ("Chamfer Dist", f"{m['chamfer']:.3f}"),
         ("Mode Coverage", f"{m['mode_coverage_pct']:.0f}%"),
     ]
-    if p.view == "sweep":
-        rows[4] = ("Cluster RMS", f"{run.per_run[0]['cluster_rms']:.3f} → {run.per_run[-1]['cluster_rms']:.3f}")
-        rows.append(("CFG w", f"{run.per_run[0]['cfg_scale']:g} → {run.per_run[-1]['cfg_scale']:g}"))
-    else:
-        rows.append(("CFG w", f"{m['cfg_scale']:g}"))
+    rows.append(("Seed", str(p.seed)))
     fs = _mono(10.5 * s)
     lw = max(d.textlength(k, font=fs) for k, _ in rows)
     vw = max(d.textlength(v, font=fs) for _, v in rows)
@@ -246,7 +240,11 @@ def _strip(img: Image.Image, run: RunResult, rect, s: float) -> None:
         d.line([(gx, py0), (gx, py1)], fill=GRID, width=1)
         d.text((gx, py1 + 2 * s), f"{k / 4:.2f}", fill=MUTED, font=_mono(8 * s), anchor="ma")
     for series, vmax, col, side in ((dist, dmax, CYAN, "l"), (st, smax, MAGENTA, "r")):
-        pts = [(X(tt), py1 - (py1 - py0) * min(v / vmax, 1.0)) for tt, v in zip(t, series, strict=True)]
+        baseline = 0 if side == "l" else 1
+        pts = [
+            (X(tt), py1 - (py1 - py0) * (v - baseline) / (vmax - baseline))
+            for tt, v in zip(t, series, strict=True)
+        ]
         if len(pts) > 1:
             d.line(pts, fill=col, width=max(1, int(1.6 * s)))
         for xx, yy in pts:
@@ -258,10 +256,12 @@ def _strip(img: Image.Image, run: RunResult, rect, s: float) -> None:
             d.text((px1 + 5 * s, py0), f"{vmax:.1f}", fill=col, font=_mono(8 * s), anchor="lm")
             d.text((px1 + 5 * s, py1), "1", fill=col, font=_mono(8 * s), anchor="lm")
     fb = _font(9.5 * s, bold=True)
-    d.text((x0 + 8 * s, y0 + 4 * s), "Distance to manifold", fill=CYAN, font=fb)
+    d.text((x0 + 8 * s, y0 + 4 * s), "Distance to reference", fill=CYAN, font=fb)
     lab = "Path straightness"
     d.text((x1 - 8 * s - d.textlength(lab, font=fb), y0 + 4 * s), lab, fill=MAGENTA, font=fb)
-    mid = "generative time  t :  0 = Gaussian prior   →   1 = data manifold"
+    mid = "generative time  t   ·   0 = Gaussian prior   →   1 = data"
+    if run.preset.view == "sweep":
+        mid = f"generative time  t   ·   curves for {run.labels[run.summary_run]}"
     d.text(((x0 + x1) / 2, y0 + 4 * s), mid, fill=MUTED, font=_font(9 * s), anchor="ma")
 
 
@@ -275,34 +275,39 @@ def _header(d: ImageDraw.ImageDraw, run: RunResult, width: int, s: float) -> flo
     return 56 * s
 
 
-def _sweep_panels(img: Image.Image, run: RunResult, rect, s: float) -> None:
+def _sweep_panels(img: Image.Image, run: RunResult, rect, s: float, progress: float) -> None:
     x0, y0, x1, y1 = rect
     n = len(run.runs)
     gap = 10 * s
     pw = (x1 - x0 - gap * (n - 1)) / n
     d = ImageDraw.Draw(img)
     centers = run.gmm.mode_centers()
-    for i, (r, lab, mm) in enumerate(zip(run.runs, run.labels, run.per_run, strict=True)):
+    for i, (r, lab) in enumerate(zip(run.runs, run.labels, strict=True)):
+        k = int(np.clip(np.searchsorted(r.times, progress + 1e-9, side="right") - 1, 0, len(r.times) - 1))
+        points = r.trajectory[k]
+        rms = float(np.sqrt(((points - points.mean(axis=0)) ** 2).sum(-1).mean()))
         px0 = x0 + i * (pw + gap)
         sub = (px0, y0 + 22 * s, px0 + pw, y1)
-        view = View(sub, run.preset.extent)
-        _grid(d, view, s)
-        _reference(img, view, run.reference, s * 0.8)
-        _trajectories(img, view, r.trajectory, r.times, s * 0.8, n_show=45)
-        _particles(img, view, r.trajectory[0], s * 0.6, CYAN, 1.2, 0.3)
-        _particles(img, view, r.final, s * 0.8, GOLD, 1.8)
-        d = ImageDraw.Draw(img)
+        panel, view, offset = _plot_panel(sub, run.preset.extent, s)
+        _reference(panel, view, run.reference, s * 0.8)
+        _trajectories(panel, view, r.trajectory[:k + 1], r.times[:k + 1], s * 0.8, n_show=45)
+        _particles(panel, view, r.trajectory[0], s * 0.6, CYAN, 1.2, 0.3)
+        _particles(panel, view, points, s * 0.8, GOLD, 1.8)
+        img.paste(panel, offset)
         c = view(centers[run.preset.class_modes[0]][None])[0]
+        c += offset
         rr = 0.55 * view.scale
         d.ellipse([c[0] - rr, c[1] - rr, c[0] + rr, c[1] + rr], outline=(255, 120, 120), width=max(1, int(s)))
+        if i == run.summary_run:
+            d.rectangle(sub, outline=GOLD, width=max(1, round(1.5 * s)))
         d.text((px0 + 4 * s, y0 + 2 * s), lab, fill=GOLD, font=_font(13 * s, bold=True))
-        d.text((px0 + pw - 4 * s, y0 + 4 * s), f"RMS {mm['cluster_rms']:.3f}", fill=CYAN,
+        d.text((px0 + pw - 4 * s, y0 + 4 * s), f"RMS {rms:.3f}", fill=CYAN,
                font=_mono(10 * s), anchor="ra")
 
 
 def render_run(run: RunResult, width: int = 960, height: int = 600, progress: float = 1.0) -> Image.Image:
     """Render one preset. `progress` in [0, 1] reveals the transport up to that generative time."""
-    s = width / 960.0
+    s = min(width / 960.0, height / 600.0)
     p = run.preset
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img)
@@ -313,29 +318,29 @@ def render_run(run: RunResult, width: int = 960, height: int = 600, progress: fl
     d = ImageDraw.Draw(img)
 
     if p.view == "sweep":
-        _sweep_panels(img, run, area, s)
+        _sweep_panels(img, run, area, s, progress)
         return img
 
-    view = View(area, p.extent)
-    _grid(d, view, s)
-    _reference(img, view, run.reference, s)
+    panel, view, offset = _plot_panel(area, p.extent, s)
+    _reference(panel, view, run.reference, s)
     main = run.runs[0]
     traj, times = main.trajectory, main.times
     k = int(np.searchsorted(times, progress + 1e-9, side="right") - 1)
     k = int(np.clip(k, 0, len(times) - 1))
 
     if p.view == "field":
-        _vector_field(img, view, MixtureModel(run.gmm), s)
-        _particles(img, view, traj[k], s, GOLD, 1.7)
+        _vector_field(panel, view, MixtureModel(run.gmm), s, t_gen=float(times[k]))
+        _particles(panel, view, traj[k], s, GOLD, 1.7)
     else:
-        _trajectories(img, view, traj[: k + 1], times[: k + 1], s,
+        _trajectories(panel, view, traj[: k + 1], times[: k + 1], s,
                       n_show=90 if p.sampler != "ddpm" else 60)
         if k == 0:
-            _particles(img, view, traj[0], s, CYAN, 1.6, 0.8)
+            _particles(panel, view, traj[0], s, CYAN, 1.6, 0.8)
         else:
-            _particles(img, view, traj[0], s, CYAN, 1.3, 0.25)
-            _particles(img, view, traj[k], s, _lerp(CYAN, GOLD, float(times[k])), 1.9)
+            _particles(panel, view, traj[0], s, CYAN, 1.3, 0.25)
+            _particles(panel, view, traj[k], s, _lerp(CYAN, GOLD, float(times[k])), 1.9)
 
+    img.paste(panel, offset)
     d = ImageDraw.Draw(img)
     _hud(d, run, area[0] + 10 * s, area[1] + 10 * s, s)
     lx, ly = area[2] - 10 * s, area[3] - 10 * s
@@ -402,7 +407,7 @@ def demo_frames(n_frames: int = 56) -> list[Image.Image]:
         u = min(1.0, f / (n_frames - hold - 1))
         prog = u * u * (3 - 2 * u)
         a = _demo_panel(left, prog, "DDPM · reverse SDE")
-        b = _demo_panel(right, prog, "Flow Matching · OT")
+        b = _demo_panel(right, prog, "Flow Matching · linear")
         canvas = Image.new("RGB", (480, 270), BG)
         canvas.paste(a.resize((240, 270), Image.Resampling.LANCZOS), (0, 0))
         canvas.paste(b.resize((240, 270), Image.Resampling.LANCZOS), (240, 0))

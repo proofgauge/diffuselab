@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 from .diffusion import DISTRIBUTIONS, SAMPLERS
@@ -16,7 +17,7 @@ def _sim_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", default=DEFAULT_PRESET, choices=PRESET_KEYS, help="Generative preset")
     p.add_argument("--sampler", default=None, choices=SAMPLERS, help="Override the sampler")
     p.add_argument("--steps", type=int, default=None, help="Integration steps override")
-    p.add_argument("--cfg", type=float, default=None, help="Classifier-free guidance scale w")
+    p.add_argument("--cfg", type=float, default=None, help="Select a guidance weight within the CFG sweep")
     p.add_argument("--particles", type=int, default=None, help="Number of particles")
     p.add_argument("--seed", type=int, default=None, help="Noise seed")
 
@@ -45,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_smp = sub.add_parser("sample", help="Run a sampler and print or export metrics / trajectories as JSON")
     _sim_args(p_smp)
-    p_smp.add_argument("--trajectory", action="store_true", help="Include sampled trajectories and curves")
+    p_smp.add_argument("--trajectory", action="store_true", help="Include full curves and indexed previews (up to 25 frames and 150 particles)")
     p_smp.add_argument("-o", "--output", default=None, help="Output JSON path (default: stdout)")
 
     p_sheet = sub.add_parser("sheet", help="Render the 3x2 proof sheet of all presets")
@@ -61,7 +62,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "render":
+        if not math.isfinite(args.progress):
+            parser.error("--progress must be finite")
+        if args.width <= 0 or args.height <= 0:
+            parser.error("render dimensions must be positive")
+    if args.command in ("sample", "render"):
+        try:
+            run = simulate(args.preset, **_kw(args))
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.command == "list":
         if args.distributions:
             for name in DISTRIBUTIONS:
@@ -71,7 +83,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{p.key:24s} | {p.sampler:14s} | {p.steps:3d} steps | {p.distribution:16s} | {p.title}")
         return 0
     if args.command == "render":
-        run = simulate(args.preset, **_kw(args))
         img = render_run(run, args.width, args.height, progress=min(max(args.progress, 0.0), 1.0))
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -79,9 +90,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(run))}")
         return 0
     if args.command == "sample":
-        run = simulate(args.preset, **_kw(args))
         data = analysis_json(run) if args.trajectory else telemetry(run)
-        text = json.dumps(data, indent=1)
+        text = json.dumps(data, indent=1, allow_nan=False)
         if args.output:
             out = Path(args.output)
             out.parent.mkdir(parents=True, exist_ok=True)

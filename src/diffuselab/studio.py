@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import math
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -37,7 +39,7 @@ main{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}
 <div><h1>DIFFUSELAB STUDIO</h1><div class="sub">DDPM · DDIM · Flow Matching · Rectified Flow · CFG · MIT</div></div>
 <label>Preset<select id="preset">__OPTIONS__</select></label>
 <label>Sampler<select id="sampler"><option value="">preset default</option>__SAMPLERS__</select></label>
-<label><span class="row"><span>Steps (NFE budget)</span><span id="v_steps">preset</span></span><input id="steps" type="range" min="1" max="120" step="1" value="30"/></label>
+<label><span class="row"><span>Integration steps</span><span id="v_steps">preset</span></span><input id="steps" type="range" min="1" max="120" step="1" value="30"/></label>
 <label><span class="row"><span>CFG Scale w</span><span id="v_cfg">preset</span></span><input id="cfg" type="range" min="0" max="10" step="0.5" value="1"/></label>
 <label><span class="row"><span>Particles</span><span id="v_particles">preset</span></span><input id="particles" type="range" min="100" max="2500" step="50" value="900"/></label>
 <label><span class="row"><span>Noise Seed</span><span id="v_seed">preset</span></span><input id="seed" type="range" min="0" max="999" step="1" value="11"/></label>
@@ -51,16 +53,24 @@ main{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}
 <script>
 const ids=["preset","sampler","steps","cfg","particles","seed"];
 const el=Object.fromEntries(ids.map(k=>[k,document.getElementById(k)]));
-let touched={};
+let touched={}, revision=0, timer;
 function q(){const p=new URLSearchParams({preset:el.preset.value});
  for(const k of ["steps","cfg","particles","seed"]) if(touched[k]) p.set(k,el[k].value);
  if(el.sampler.value) p.set("sampler",el.sampler.value);
  return p.toString();}
-function refresh(){const s=q();
- document.getElementById("preview").src="/api/render.png?"+s;
+function refresh(delay=0){const s=q(), current=++revision;
+ el.cfg.disabled=el.preset.value!=="cfg-guidance-sweep";
  document.getElementById("dlPng").href="/api/render.png?"+s+"&download=1";
  document.getElementById("dlJson").href="/api/analysis.json?"+s;
+ document.getElementById("stats").textContent="Calculating...";
+ clearTimeout(timer);
+ timer=setTimeout(()=>load(s,current),delay);
+}
+function load(s,current){
+ document.getElementById("preview").src="/api/render.png?"+s;
  fetch("/api/analyze?"+s).then(r=>r.json()).then(d=>{
+  if(current!==revision)return;
+  if(d.error){document.getElementById("stats").textContent=d.error;return;}
   for(const [k,v] of [["steps",d.steps],["cfg",d.cfg_scale],["particles",d.particles],["seed",d.seed]])
     if(!touched[k]){el[k].value=v;}
   document.getElementById("v_steps").textContent=d.steps;
@@ -72,10 +82,14 @@ function refresh(){const s=q();
    "\\nCHAMFER DIST: "+d.chamfer.toFixed(4)+"\\nSLICED WASSERSTEIN: "+d.sliced_wasserstein.toFixed(4)+
    "\\nMODE COVERAGE: "+d.mode_coverage_pct+"%\\nCFG w: "+d.cfg_scale;
   if(d.sweep){t+="\\n\\nCFG SWEEP";for(const r of d.sweep){t+="\\n w="+r.cfg_scale+"  cluster RMS "+r.cluster_rms.toFixed(3);}}
-  document.getElementById("stats").textContent=t;}).catch(()=>{});
+  document.getElementById("stats").textContent=t;}).catch(()=>{
+   if(current===revision)document.getElementById("stats").textContent="Could not load metrics.";
+  });
 }
-for(const k of ids){el[k].addEventListener("input",()=>{if(!["preset","sampler"].includes(k))touched[k]=true;
- if(k==="preset"){touched={};} refresh();});}
+for(const k of ids){el[k].addEventListener("input",()=>{
+ const slider=el[k].type==="range";
+ if(slider){touched[k]=true;document.getElementById("v_"+k).textContent=el[k].value;}
+ if(k==="preset"){touched={};} refresh(slider?180:0);});}
 document.getElementById("resetBtn").onclick=()=>{touched={};el.sampler.value="";refresh();};
 refresh();
 </script></body></html>"""
@@ -94,14 +108,18 @@ def parse_params(query: dict[str, list[str]]) -> dict:
     def f(name: str) -> float | None:
         if name not in query or query[name][0] == "":
             return None
-        return float(query[name][0])
+        number = float(query[name][0])
+        if not math.isfinite(number):
+            raise ValueError(f"{name} must be finite")
+        return number
 
     def clamp(v: float | None, lo: float, hi: float) -> float | None:
         return None if v is None else min(max(v, lo), hi)
 
     steps = clamp(f("steps"), 1, 400)
     particles = clamp(f("particles"), 50, 3000)
-    seed = f("seed")
+    raw_seed = query.get("seed", [""])[0]
+    seed = int(raw_seed) if raw_seed else None
     sampler = query.get("sampler", [""])[0] or None
     if sampler is not None and sampler not in SAMPLERS:
         raise ValueError(f"unknown sampler {sampler!r}")
@@ -110,7 +128,7 @@ def parse_params(query: dict[str, list[str]]) -> dict:
         "steps": None if steps is None else int(steps),
         "cfg_scale": clamp(f("cfg"), 0.0, 15.0),
         "particles": None if particles is None else int(particles),
-        "seed": None if seed is None else int(seed),
+        "seed": seed,
         "sampler": sampler,
     }
 
@@ -125,8 +143,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        self.end_headers()
-        self.wfile.write(body)
+        # Changing settings can cancel a preview while its replacement is rendering.
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.end_headers()
+            self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -151,10 +171,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             dl = f"{name}.png" if "download" in query else None
             self._send(HTTPStatus.OK, "image/png", buf.getvalue(), filename=dl)
         elif parsed.path == "/api/analysis.json":
-            body = json.dumps(analysis_json(run), indent=1).encode("utf-8")
+            body = json.dumps(analysis_json(run), indent=1, allow_nan=False).encode("utf-8")
             self._send(HTTPStatus.OK, "application/json", body, filename=f"{name}-analysis.json")
         else:
-            self._send(HTTPStatus.OK, "application/json", json.dumps(telemetry(run)).encode("utf-8"))
+            self._send(HTTPStatus.OK, "application/json", json.dumps(telemetry(run), allow_nan=False).encode("utf-8"))
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:

@@ -207,7 +207,7 @@ def test_studio_html_and_params():
     html = studio_html()
     for k in PRESET_KEYS:
         assert k in html
-    for label in ("Steps (NFE budget)", "CFG Scale w", "Particles", "Noise Seed", "Export PNG", "Export JSON"):
+    for label in ("Integration steps", "CFG Scale w", "Particles", "Noise Seed", "Export PNG", "Export JSON"):
         assert label in html
     p = parse_params({"preset": ["ddim-two-moons"], "steps": ["999"], "particles": ["5"]})
     assert p["steps"] == 400 and p["particles"] == 50

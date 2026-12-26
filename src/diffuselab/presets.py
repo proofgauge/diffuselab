@@ -51,7 +51,7 @@ PRESET_LIST: tuple[Preset, ...] = (
            "Deterministic 20-step probability-flow ODE carving crisp interlocking crescents",
            "two-moons", "ddim", 20, particles=1100, seed=5),
     Preset("flow-matching-spiral", "Flow Matching · Double Spiral",
-           "Optimal-transport velocity field carrying noise along smooth streamlines",
+           "Linear flow-matching field carrying noise along smooth streamlines",
            "double-spiral", "flow-matching", 24, particles=1100, seed=8),
     Preset("rectified-flow-4step", "Rectified Flow · Checkerboard",
            "Reflow-straightened trajectories generating a sharp checkerboard in 4 Euler steps",
@@ -71,7 +71,7 @@ DEFAULT_PRESET = PRESET_LIST[0].key
 SAMPLER_LABELS = {
     "ddpm": "DDPM reverse SDE",
     "ddim": "DDIM prob-flow ODE",
-    "flow-matching": "Flow Matching (OT)",
+    "flow-matching": "Flow Matching (linear)",
     "rectified-flow": "Rectified Flow (reflow)",
 }
 
@@ -87,8 +87,12 @@ def list_presets() -> tuple[Preset, ...]:
 
 
 @lru_cache(maxsize=8)
-def _reflow(distribution: str):
-    return fit_reflow(MixtureModel(get_distribution(distribution)), n_pairs=3000, bandwidth=0.05)
+def _reflow(distribution: str, class_modes: tuple[int, ...] | None, cfg_scale: float):
+    gmm = get_distribution(distribution)
+    return fit_reflow(
+        MixtureModel(gmm, class_modes), n_pairs=3000, bandwidth=0.05,
+        uncond=MixtureModel(gmm) if class_modes is not None else None, cfg_scale=cfg_scale,
+    )
 
 
 @dataclass
@@ -100,6 +104,8 @@ class RunResult:
     reference: np.ndarray
     metrics: dict
     per_run: list[dict]
+    metric_reference: np.ndarray
+    summary_run: int
 
 
 def _run_one(p: Preset, x0: np.ndarray, sampler: str, steps: int, cfg: float,
@@ -114,7 +120,10 @@ def _run_one(p: Preset, x0: np.ndarray, sampler: str, steps: int, cfg: float,
     if sampler == "flow-matching":
         return sample_flow(model, x0, steps, cfg, uncond)
     if sampler == "rectified-flow":
-        return sample_rectified(_reflow(p.distribution), x0, steps)
+        field = _reflow(p.distribution, p.class_modes, cfg if p.class_modes is not None else 1.0)
+        result = sample_rectified(field, x0, steps)
+        result.guided = p.class_modes is not None and cfg != 1.0
+        return result
     raise ValueError(f"unknown sampler {sampler!r}; choose from {list(SAMPLERS)}")
 
 
@@ -151,16 +160,29 @@ def simulate(key: str = DEFAULT_PRESET, *, steps: int | None = None, cfg_scale: 
     if steps is not None:
         over["steps"] = int(min(max(steps, 1), 400))
     if cfg_scale is not None:
-        over["cfg_scale"] = float(min(max(cfg_scale, 0.0), 15.0))
+        if not np.isfinite(cfg_scale):
+            raise ValueError("cfg_scale must be finite")
+        if p.class_modes is not None:
+            over["cfg_scale"] = float(min(max(cfg_scale, 0.0), 15.0))
     if particles is not None:
         over["particles"] = int(min(max(particles, 50), 3000))
     if seed is not None:
+        if seed < 0:
+            raise ValueError("seed must be non-negative")
         over["seed"] = int(seed)
     if sampler is not None:
         if sampler not in SAMPLERS:
             raise ValueError(f"unknown sampler {sampler!r}; choose from {list(SAMPLERS)}")
         over["sampler"] = sampler
-    p = replace(p, **over)
+    base = p
+    p = replace(base, **over)
+    if p.view != "sweep" and (p.sampler, p.steps) != (base.sampler, base.steps):
+        title = "VP Score Field" if p.view == "field" else SAMPLER_LABELS[p.sampler]
+        target = p.distribution.replace("-", " ").title()
+        p = replace(
+            p, title=f"{title} · {target}",
+            tagline=f"{SAMPLER_LABELS[p.sampler]} · {p.steps} integration steps · seed {p.seed}",
+        )
 
     gmm = get_distribution(p.distribution)
     rng = np.random.default_rng(p.seed)
@@ -174,56 +196,49 @@ def simulate(key: str = DEFAULT_PRESET, *, steps: int | None = None, cfg_scale: 
     runs: list[SampleResult] = []
     labels: list[str] = []
     per_run: list[dict] = []
-    if p.view == "sweep" and p.cfg_sweep:
-        sweep = p.cfg_sweep
-        if cfg_scale is not None and p.cfg_scale not in sweep:
-            sweep = tuple(sorted(set(sweep) | {p.cfg_scale}))
-        for w in sweep:
-            r = _run_one(replace(p, class_modes=p.class_modes), x0, p.sampler, p.steps, w,
-                         np.random.default_rng(p.seed + 1))
-            runs.append(r)
-            labels.append(f"w = {w:g}")
-            mm = _metrics_for(r, gmm, metric_ref, p.class_modes)
-            mm["cfg_scale"] = w
-            per_run.append(mm)
-        metrics = dict(per_run[0])
-        metrics["cfg_scale"] = sweep[-1]
-        metrics["sweep"] = list(sweep)
-    else:
-        r = _run_one(p, x0, p.sampler, p.steps, p.cfg_scale, np.random.default_rng(p.seed + 1))
-        runs.append(r)
-        labels.append(SAMPLER_LABELS[p.sampler])
-        metrics = _metrics_for(r, gmm, metric_ref, p.class_modes)
-        metrics["cfg_scale"] = p.cfg_scale
-        per_run.append(metrics)
+    sweep = tuple(sorted(set(p.cfg_sweep) | {p.cfg_scale}))
+    if p.view == "sweep":
+        p = replace(
+            p, cfg_sweep=sweep,
+            title=f"Classifier-Free Guidance · w = {sweep[0]:g} → {sweep[-1]:g}",
+            tagline=f"{SAMPLER_LABELS[p.sampler]} · highlighted panel supplies both curves",
+        )
+    for w in sweep:
+        # Common random numbers isolate the effect of guidance in a stochastic sweep.
+        result = _run_one(p, x0, p.sampler, p.steps, w, np.random.default_rng(p.seed + 1))
+        runs.append(result)
+        labels.append(f"w = {w:g}" if p.view == "sweep" else SAMPLER_LABELS[p.sampler])
+        row = _metrics_for(result, gmm, metric_ref, p.class_modes)
+        row["cfg_scale"] = w
+        per_run.append(row)
 
-    # curves for the bottom strip: mean distance to manifold & cumulative straightness vs t
-    main = runs[-1] if p.view == "sweep" else runs[0]
-    ref_small = reference[:400]
-    dist_curve = [float(distance_to_manifold(main.trajectory[i], ref_small).mean())
-                  for i in range(len(main.times))]
+    # The selected panel supplies every headline metric and both curves.
+    summary_run = sweep.index(p.cfg_scale)
+    main = runs[summary_run]
+    metrics = dict(per_run[summary_run])
+    if p.view == "sweep":
+        metrics["sweep"] = list(sweep)
+    ref_small = metric_ref[:400]
+    dist_curve = [float(distance_to_manifold(points, ref_small).mean()) for points in main.trajectory]
     plen = path_lengths(main.trajectory)
     disp = np.linalg.norm(main.trajectory - main.trajectory[0], axis=-1)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = np.where(disp > 0.15, plen / np.maximum(disp, 1e-9), np.nan)
-    straight_curve = [float(np.nanmean(ratio[i])) if np.isfinite(ratio[i]).any() else 1.0
-                      for i in range(len(main.times))]
+    straight_curve = []
+    for length, displacement in zip(plen, disp, strict=True):
+        moving = displacement > 1e-6
+        straight_curve.append(
+            float(np.mean(length[moving] / displacement[moving])) if moving.any() else 1.0
+        )
     metrics["distance_curve"] = dist_curve
     metrics["straightness_curve"] = straight_curve
     metrics["times"] = [float(t) for t in main.times]
     metrics["sampler"] = p.sampler
     metrics["particles"] = p.particles
     metrics["seed"] = p.seed
-    return RunResult(p, gmm, runs, labels, reference, metrics, per_run)
+    return RunResult(p, gmm, runs, labels, reference, metrics, per_run, metric_ref, summary_run)
 
 
-def telemetry(run: RunResult) -> dict:
-    p = run.preset
-    m = run.metrics
-    out = {
-        "preset": p.key,
-        "distribution": p.distribution,
-        "sampler": p.sampler,
+def _summary(m: dict) -> dict:
+    result = {
         "steps": m["steps"],
         "nfe": m["nfe"],
         "straightness": round(m["straightness"], 4),
@@ -231,27 +246,47 @@ def telemetry(run: RunResult) -> dict:
         "sliced_wasserstein": round(m["sliced_wasserstein"], 4),
         "mode_coverage_pct": round(m["mode_coverage_pct"], 1),
         "cfg_scale": m["cfg_scale"],
+    }
+    if "class_spread" in m:
+        result["class_spread"] = round(m["class_spread"], 4)
+        result["cluster_rms"] = round(m["cluster_rms"], 4)
+    return result
+
+
+def telemetry(run: RunResult) -> dict:
+    p = run.preset
+    out = {
+        "preset": p.key,
+        "distribution": p.distribution,
+        "sampler": p.sampler,
+        **_summary(run.metrics),
         "particles": p.particles,
         "seed": p.seed,
+        "summary_run": run.summary_run,
+        "reference_particles": len(run.metric_reference),
     }
     if p.view == "sweep":
-        out["sweep"] = [
-            {"cfg_scale": r["cfg_scale"], "cluster_rms": round(r["cluster_rms"], 4),
-             "class_spread": round(r["class_spread"], 4),
-             "mode_coverage_pct": round(r["mode_coverage_pct"], 1)}
-            for r in run.per_run
-        ]
+        out["sweep"] = [_summary(row) for row in run.per_run]
     return out
 
 
 def analysis_json(run: RunResult) -> dict:
+    """Export complete curves and an indexed preview including both endpoints."""
     out = telemetry(run)
     out["times"] = [round(t, 4) for t in run.metrics["times"]]
     out["distance_curve"] = [round(v, 4) for v in run.metrics["distance_curve"]]
     out["straightness_curve"] = [round(v, 4) for v in run.metrics["straightness_curve"]]
-    stride = max(1, run.preset.particles // 150)
+    n, steps = run.preset.particles, run.preset.steps
+    particle_ids = np.linspace(0, n - 1, min(n, 150), dtype=int)
+    step_ids = np.linspace(0, steps, min(steps + 1, 25), dtype=int)
     out["trajectories"] = [
-        {"label": lab, "points": np.round(r.trajectory[:: max(1, len(r.times) // 24), ::stride], 4).tolist()}
+        {
+            "label": lab,
+            "step_indices": step_ids.tolist(),
+            "particle_indices": particle_ids.tolist(),
+            "times": [out["times"][i] for i in step_ids],
+            "points": np.round(r.trajectory[np.ix_(step_ids, particle_ids)], 4).tolist(),
+        }
         for lab, r in zip(run.labels, run.runs, strict=True)
     ]
     return out
