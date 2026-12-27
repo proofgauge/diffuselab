@@ -176,10 +176,11 @@ def test_renderer_progress():
 
 def test_proof_sheet_and_demo(tmp_path):
     sheet = render_proof_sheet(tmp_path / "sheet.png")
-    assert Image.open(sheet).size == (2880, 1200)
+    with Image.open(sheet) as image:
+        assert image.size == (2880, 1200)
     gif = render_demo_gif(tmp_path / "demo.gif")
-    im = Image.open(gif)
-    assert im.size == (480, 270)
+    with Image.open(gif) as im:
+        assert im.size == (480, 270)
     assert gif.stat().st_size < 8 * 1024 * 1024
 
 
@@ -198,7 +199,8 @@ def test_cli_list_sample_render(tmp_path, capsys):
     png = tmp_path / "r.png"
     assert main(["render", "--preset", "score-vector-field", "--particles", "200", "-o", str(png),
                  "--width", "480", "--height", "300"]) == 0
-    assert Image.open(png).size == (480, 300)
+    with Image.open(png) as image:
+        assert image.size == (480, 300)
     assert main(["sheet", "-o", str(tmp_path / "s.png")]) == 0
     assert (tmp_path / "s.png").exists()
 
@@ -207,7 +209,7 @@ def test_studio_html_and_params():
     html = studio_html()
     for k in PRESET_KEYS:
         assert k in html
-    for label in ("Steps (NFE budget)", "CFG Scale w", "Particles", "Noise Seed", "Export PNG", "Export JSON"):
+    for label in ("Integration steps", "CFG Scale w", "Particles", "Noise Seed", "Export PNG", "Export JSON"):
         assert label in html
     p = parse_params({"preset": ["ddim-two-moons"], "steps": ["999"], "particles": ["5"]})
     assert p["steps"] == 400 and p["particles"] == 50
@@ -232,10 +234,12 @@ def test_studio_server_endpoints():
         assert "distance_curve" in js
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/api/analyze?preset=bad")
-        assert e.value.code == 400
+        with e.value as response:
+            assert response.code == 400
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/missing")
-        assert e.value.code == 404
+        with e.value as response:
+            assert response.code == 404
     finally:
         server.shutdown()
         server.server_close()
