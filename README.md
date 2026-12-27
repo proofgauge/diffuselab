@@ -19,6 +19,40 @@ diffuselab studio
 
 Open [the local studio](http://127.0.0.1:8765) to adjust a preset and export PNG or JSON. Stop the server with Ctrl+C. The CLI accepts `--sampler`, `--steps`, `--particles` and a nonnegative `--seed`. The CFG sweep also accepts `--cfg`. Steps are clamped to 1–400, particles to 50–3000 and CFG to 0–15. JSON records the effective parameters. Use modest particle counts for interactive work, especially with reflow.
 
+## Match a figure to its points
+
+In Studio, use **Preview step** to move from step 0 (the original noise) to the last integration step. The preview and its readout come from one simulation. The PNG download uses those exact preview bytes. When a setting changes, both export links stay unavailable until the new image is ready.
+
+Use the same settings in the CLI to save an intermediate step and its data.
+
+```bash
+diffuselab render --preset ddim-two-moons --steps 10 --particles 50 --seed 44 \
+  --progress 0.5 -o build/step-5.png
+diffuselab sample --preset ddim-two-moons --steps 10 --particles 50 --seed 44 \
+  --progress 0.5 --trajectory -o build/step-5.json
+```
+
+This example shows **step 5 of 10**. The image reports 10 field evaluations and a Chamfer distance of about 0.455. The full run takes 20 evaluations and ends near 0.208. The two bottom curves always span the full run so different snapshots share the same axes.
+
+```python
+import json
+from pathlib import Path
+
+data = json.loads(Path("build/step-5.json").read_text())
+frame = data["frame"]
+assert (frame["step"], frame["time"], frame["nfe"]) == (5, 0.5, 10)
+assert data["nfe"] == 20
+preview = data["trajectories"][data["summary_run"]]
+xy = preview["points"][preview["step_indices"].index(frame["step"])]
+assert len(xy) == 50
+```
+
+- `--progress` takes a finite value between 0 and 1. It selects the last completed step, with no interpolation. For exact selection use `step / steps`. The example uses the first five steps of the ten-step run. Running the solver with `--steps 5` changes the integration grid.
+- With a selection, `frame` records the requested progress, displayed time, step and metrics of the displayed points. For a guidance comparison, `frame.sweep` records each panel at that step. The top-level fields retain the final metrics. Omitting `--progress` preserves the original JSON layout.
+- The trajectory preview reserves space for the selected step, the prior and the final step, including in long runs. On the Python side, pass the same `progress` value to `render_run`, `telemetry` and `diffuselab.presets.analysis_json`.
+
+File exports use a temporary file next to the output and replace an existing regular file only after encoding succeeds. Use `.png` for a figure or sheet, `.json` for data and `.gif` for the demo. Extensionless paths are accepted. Conflicting extensions and symbolic link destinations are rejected.
+
 ## Reproduce a guidance sweep
 
 How does a tighter cluster affect agreement with the desired distribution? Use identical inputs for the data export and figure.
@@ -162,7 +196,7 @@ MIT © 2026 proofgauge
 
 ### Using Studio in a narrow window
 
-At widths up to 800 px, use the Settings and Preview links to move between the controls and a full-width image. The browser test checks both links, the rendered preview width and the form labels at eight window sizes.
+At widths up to 800 px, use the Settings and Preview links to move between the controls and a full-width image. The browser test checks both links, the rendered preview width and the form labels at eight window sizes. It also checks that the selected step, downloaded PNG and JSON agree and that stale downloads are disabled while a new image loads. Run `python -m pytest tests/test_displayed_step.py` for the corresponding offline checks.
 
 Start Studio on the loopback interface. With Node.js, Playwright and its Chromium
 browser installed for testing, run this command in another terminal from the

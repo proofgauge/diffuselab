@@ -253,7 +253,37 @@ def _summary(m: dict) -> dict:
     return result
 
 
-def telemetry(run: RunResult) -> dict:
+def step_index(progress: float, steps: int) -> int:
+    """Select the latest completed step on the uniform integration grid."""
+    if not np.isfinite(progress) or not 0 <= progress <= 1:
+        raise ValueError("progress must be finite and between 0 and 1")
+    # Multiplication can move a boundary to either side of the integer.
+    # Compare with the same quotients used by Studio's discrete slider.
+    index = int(progress * steps)
+    if index < steps and (index + 1) / steps <= progress:
+        return index + 1
+    if index / steps > progress:
+        return index - 1
+    return index
+
+
+def step_metrics(run: RunResult, panel: int, index: int) -> dict:
+    """Measure the displayed prefix against the original reference cloud."""
+    result = run.runs[panel]
+    if index == run.preset.steps:
+        return run.per_run[panel]
+    # Each sampler has a fixed evaluation cost per integration step. Slicing
+    # the existing path preserves its time grid and stochastic increments.
+    prefix = replace(
+        result, trajectory=result.trajectory[:index + 1], times=result.times[:index + 1],
+        nfe=result.nfe * index // run.preset.steps,
+    )
+    row = _metrics_for(prefix, run.gmm, run.metric_reference, run.preset.class_modes)
+    row["cfg_scale"] = run.per_run[panel]["cfg_scale"]
+    return row
+
+
+def telemetry(run: RunResult, *, progress: float | None = None) -> dict:
     p = run.preset
     out = {
         "preset": p.key,
@@ -267,18 +297,34 @@ def telemetry(run: RunResult) -> dict:
     }
     if p.view == "sweep":
         out["sweep"] = [_summary(row) for row in run.per_run]
+    if progress is not None:
+        step = step_index(progress, p.steps)
+        rows = [_summary(step_metrics(run, i, step)) for i in range(len(run.runs))]
+        frame = dict(rows[run.summary_run])
+        frame["step"] = frame.pop("steps")
+        frame["time"] = step / p.steps
+        frame["requested_progress"] = float(progress)
+        if p.view == "sweep":
+            frame["sweep"] = rows
+        out["frame"] = frame
     return out
 
 
-def analysis_json(run: RunResult) -> dict:
+def analysis_json(run: RunResult, *, progress: float | None = None) -> dict:
     """Export complete curves and an indexed preview including both endpoints."""
-    out = telemetry(run)
+    out = telemetry(run, progress=progress)
     out["times"] = [round(t, 4) for t in run.metrics["times"]]
     out["distance_curve"] = [round(v, 4) for v in run.metrics["distance_curve"]]
     out["straightness_curve"] = [round(v, 4) for v in run.metrics["straightness_curve"]]
     n, steps = run.preset.particles, run.preset.steps
     particle_ids = np.linspace(0, n - 1, min(n, 150), dtype=int)
     step_ids = np.linspace(0, steps, min(steps + 1, 25), dtype=int)
+    if progress is not None and (step := out["frame"]["step"]) not in step_ids:
+        # Reserve one preview slot for the displayed frame without dropping
+        # either endpoint or exceeding the existing 25-frame export budget.
+        nearest = int(np.argmin(np.abs(step_ids[1:-1] - step))) + 1
+        step_ids[nearest] = step
+        step_ids.sort()
     out["trajectories"] = [
         {
             "label": lab,

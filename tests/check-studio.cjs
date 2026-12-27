@@ -1,6 +1,49 @@
 // Run this against a local Studio with Playwright installed for testing.
 const assert = require("node:assert/strict");
+const { readFile } = require("node:fs/promises");
 const { chromium, firefox, webkit } = require("playwright");
+
+async function checkStep(page, root) {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.locator("#particles").press("Home");
+  await page.locator("#steps").press("Home");
+  await page.locator("#steps").press("ArrowRight");
+  await page.waitForFunction(() =>
+    document.querySelector("#v_frame").textContent === "2 / 2" &&
+    document.querySelector("#v_particles").textContent === "100" &&
+    document.querySelector("#dlPng").hasAttribute("href"));
+
+  const chosen = url => url.origin === root.origin && url.pathname === "/api/render.png" &&
+    url.searchParams.get("progress") === "0.5" && url.searchParams.get("steps") === "2";
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  await page.route(chosen, async route => { await waiting; await route.continue(); }, { times: 1 });
+  const request = page.waitForRequest(req => chosen(new URL(req.url())));
+  await page.locator("#frame").press("ArrowLeft");
+  await request;
+  for (const link of ["#dlPng", "#dlJson"]) assert.equal(await page.locator(link).getAttribute("href"), null);
+  const received = page.waitForResponse(res => chosen(new URL(res.url())));
+  release();
+  const response = await received;
+  const report = JSON.parse(await response.headerValue("X-DiffuseLab-Telemetry"));
+  assert.equal(report.frame.step, 1);
+  assert.equal(report.frame.nfe, 1);
+  const original = await response.body();
+  await page.waitForFunction(() => document.querySelector("#dlPng").hasAttribute("href"));
+  assert.equal(await page.locator("#v_frame").textContent(), "1 / 2");
+  assert.match(await page.locator("#stats").textContent(), /STEP: 1 \/ 2/);
+  assert.equal(await page.locator("#preview").getAttribute("src"), await page.locator("#dlPng").getAttribute("href"));
+  async function download(selector) {
+    const event = page.waitForEvent("download");
+    await page.locator(selector).click();
+    return readFile(await (await event).path());
+  }
+  assert.ok(original.equals(await download("#dlPng")));
+  const data = JSON.parse((await download("#dlJson")).toString("utf8"));
+  assert.deepEqual(data.frame, report.frame);
+  assert.equal(data.steps, 2);
+  assert.deepEqual(data.trajectories[0].step_indices, [0, 1, 2]);
+}
 
 async function main() {
   const root = new URL(process.argv[2]);
@@ -14,6 +57,10 @@ async function main() {
     const page = await browser.newPage();
     page.setDefaultTimeout(60000);
     const errors = [];
+    const duplicateRequests = [];
+    page.on("request", request => {
+      if (new URL(request.url()).pathname === "/api/analyze") duplicateRequests.push(request.url());
+    });
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", route =>
       new URL(route.request().url()).origin === root.origin ? route.continue() : route.abort());
@@ -64,8 +111,10 @@ async function main() {
         });
       }
     }
+    await checkStep(page, root);
+    assert.deepEqual(duplicateRequests, []);
     assert.deepEqual(errors, []);
-    console.log("Studio passed at eight widths");
+    console.log("Studio passed at eight widths and exported the selected step");
   } finally {
     await browser.close();
   }
